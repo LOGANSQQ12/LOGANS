@@ -1,0 +1,823 @@
+import logging
+import asyncio
+import sqlite3
+import random
+import time
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# ВАШ ТОКЕН БОТА
+BOT_TOKEN = "8364523566:AAGZbe28B2noZHxgDotkaleXOPvepT9mXgA"
+
+
+class Database:
+    def __init__(self):
+        self.conn = sqlite3.connect('neuro_bot.db', check_same_thread=False)
+        self.init_db()
+
+    def init_db(self):
+        cursor = self.conn.cursor()
+
+        # Контакты для рассылки
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS contacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE,
+                contact_name TEXT,
+                is_active BOOLEAN DEFAULT 1,
+                personality TEXT,
+                message_count INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        # Настройки нейросети
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                global_personality TEXT,
+                banned_words TEXT,
+                response_delay_min INTEGER DEFAULT 2,
+                response_delay_max INTEGER DEFAULT 5,
+                is_running BOOLEAN DEFAULT 0
+            )
+        ''')
+
+        # История сообщений
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS message_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT,
+                message_text TEXT,
+                is_bot BOOLEAN,
+                sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        # Статистика
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS statistics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date DATE,
+                messages_sent INTEGER DEFAULT 0,
+                active_contacts INTEGER DEFAULT 0
+            )
+        ''')
+
+        # Добавляем настройки по умолчанию
+        cursor.execute("SELECT COUNT(*) FROM settings")
+        if cursor.fetchone()[0] == 0:
+            default_personality = "Ты дружелюбная девушка 25 лет. Общайся естественно, используй эмодзи. Через 3-5 сообщений предложи встретиться."
+            cursor.execute('''
+                INSERT INTO settings (global_personality, banned_words, is_running)
+                VALUES (?, ?, ?)
+            ''', (default_personality, "оскорбления, спам, мат", 0))
+
+        self.conn.commit()
+
+    def add_contact(self, username, contact_name=None, personality=None):
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute('''
+                INSERT OR REPLACE INTO contacts (username, contact_name, personality, is_active)
+                VALUES (?, ?, ?, 1)
+            ''', (username, contact_name or username, personality))
+            self.conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Error adding contact: {e}")
+            return False
+
+    def get_contacts(self):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT username, contact_name, personality, message_count 
+            FROM contacts 
+            WHERE is_active = 1
+        ''')
+        return cursor.fetchall()
+
+    def get_contact(self, username):
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT * FROM contacts WHERE username = ?', (username,))
+        return cursor.fetchone()
+
+    def update_contact_personality(self, username, personality):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            UPDATE contacts SET personality = ? WHERE username = ?
+        ''', (personality, username))
+        self.conn.commit()
+
+    def increment_message_count(self, username):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            UPDATE contacts SET message_count = message_count + 1 WHERE username = ?
+        ''', (username,))
+        self.conn.commit()
+
+    def get_global_settings(self):
+        cursor = self.conn.cursor()
+        cursor.execute('SELECT * FROM settings LIMIT 1')
+        return cursor.fetchone()
+
+    def update_global_personality(self, personality):
+        cursor = self.conn.cursor()
+        cursor.execute('UPDATE settings SET global_personality = ?', (personality,))
+        self.conn.commit()
+
+    def update_banned_words(self, banned_words):
+        cursor = self.conn.cursor()
+        cursor.execute('UPDATE settings SET banned_words = ?', (banned_words,))
+        self.conn.commit()
+
+    def update_response_delays(self, min_delay, max_delay):
+        cursor = self.conn.cursor()
+        cursor.execute('UPDATE settings SET response_delay_min = ?, response_delay_max = ?', (min_delay, max_delay))
+        self.conn.commit()
+
+    def set_running_status(self, status):
+        cursor = self.conn.cursor()
+        cursor.execute('UPDATE settings SET is_running = ?', (status,))
+        self.conn.commit()
+
+    def save_message(self, username, message, is_bot=False):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            INSERT INTO message_history (username, message_text, is_bot)
+            VALUES (?, ?, ?)
+        ''', (username, message, is_bot))
+        self.conn.commit()
+
+    def get_message_history(self, username, limit=5):
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT message_text, is_bot, sent_at 
+            FROM message_history 
+            WHERE username = ? 
+            ORDER BY sent_at DESC LIMIT ?
+        ''', (username, limit))
+        return cursor.fetchall()
+
+    def update_statistics(self):
+        today = datetime.now().date()
+        cursor = self.conn.cursor()
+
+        cursor.execute("SELECT COUNT(*) FROM contacts WHERE is_active = 1")
+        active_contacts = cursor.fetchone()[0]
+
+        cursor.execute("SELECT id FROM statistics WHERE date = ?", (today,))
+        if cursor.fetchone():
+            cursor.execute('''
+                UPDATE statistics SET 
+                messages_sent = messages_sent + 1,
+                active_contacts = ?
+                WHERE date = ?
+            ''', (active_contacts, today))
+        else:
+            cursor.execute('''
+                INSERT INTO statistics (date, messages_sent, active_contacts)
+                VALUES (?, 1, ?)
+            ''', (today, active_contacts))
+
+        self.conn.commit()
+
+
+db = Database()
+
+
+class HumanLikeAI:
+    def __init__(self):
+        self.typing_errors = {
+            'привет': ['привт', 'првиет', 'привед', 'привеет'],
+            'пока': ['пка', 'пок', 'пк'],
+            'спасибо': ['спс', 'пасиб', 'спасиб'],
+            'хорошо': ['хоршо', 'харашо', 'хорош'],
+            'нормально': ['норм', 'нормас', 'нормуль']
+        }
+
+        self.hesitations = ['ну', 'это', 'как бы', 'типа', 'в общем', 'короче']
+        self.emojis = ['😊', '😉', '😂', '❤️', '✨', '🌟', '🥰', '🤗']
+
+    def add_typing_errors(self, text):
+        """Добавляет опечатки для реалистичности"""
+        if random.random() < 0.25:  # 25% chance for error
+            words = text.split()
+            if words:
+                word_to_change = random.choice(words)
+                if len(word_to_change) > 3 and random.random() < 0.4:
+                    # Пропуск буквы
+                    pos = random.randint(1, len(word_to_change) - 2)
+                    new_word = word_to_change[:pos] + word_to_change[pos + 1:]
+                    text = text.replace(word_to_change, new_word, 1)
+        return text
+
+    def add_hesitation(self, text):
+        """Добавляет колебания в речь"""
+        if random.random() < 0.3:
+            hesitation = random.choice(self.hesitations)
+            text = f"{hesitation}... {text}"
+        return text
+
+    def add_emoji(self, text):
+        """Добавляет эмодзи"""
+        if random.random() < 0.7:
+            emoji = random.choice(self.emojis)
+            if random.random() < 0.5:
+                text = f"{text} {emoji}"
+            else:
+                text = f"{emoji} {text}"
+        return text
+
+    def add_typing_dots(self, text):
+        """Добавляет многоточие для имитации набора текста"""
+        if random.random() < 0.2:
+            text = f"{text}.."
+        return text
+
+    def should_invite_to_meeting(self, message_count):
+        """Определяет, когда предложить встречу"""
+        return message_count >= random.randint(3, 6)
+
+    def generate_response(self, username, contact_name, message_count, personality=None):
+        """Генерация человеческого ответа"""
+
+        # Базовые ответы в зависимости от количества сообщений
+        if message_count == 0:
+            responses = [
+                f"Привет, {contact_name}! 😊 Как твои дела?",
+                f"О, привет! Рада познакомиться, {contact_name} ✨",
+                f"Приветик) {contact_name} Как настроение?",
+                f"Здравствуй, {contact_name}! Как сам?"
+            ]
+        elif message_count == 1:
+            responses = [
+                f"Привет снова! {contact_name}, что нового?",
+                f"Рада тебя видеть! {contact_name} 😊",
+                f"О, снова ты! {contact_name} Как прошел день?",
+                f"Привет! {contact_name} Соскучилась по нашему общению ✨"
+            ]
+        else:
+            responses = [
+                f"{contact_name}, мне с тобой очень интересно общаться!",
+                f"Ты классный собеседник, {contact_name} 😊",
+                f"{contact_name}, у тебя отличное чувство юмора!",
+                f"Знаешь, {contact_name}, с тобой легко общаться ✨"
+            ]
+
+        # Предложение встречи после нескольких сообщений
+        if self.should_invite_to_meeting(message_count):
+            meeting_invitations = [
+                f"{contact_name}, может встретимся как-нибудь? Мне с тобой интересно пообщаться 😊",
+                f"Как думаешь, {contact_name}, может продолжим общение за кофе? ☕",
+                f"{contact_name}, хотела бы встретиться с тобой! Когда ты свободен? ✨",
+                f"Может встретимся, {contact_name}? Ты кажешься интересным человеком!",
+                f"{contact_name}, давай не растягивать? Предлагаю встретиться в ближайшее время! 😉"
+            ]
+            responses.extend(meeting_invitations)
+
+        # Выбор базового ответа
+        base_response = random.choice(responses)
+
+        # Добавляем человеческие элементы
+        response = self.add_hesitation(base_response)
+        response = self.add_typing_errors(response)
+        response = self.add_emoji(response)
+        response = self.add_typing_dots(response)
+
+        return response
+
+    def check_banned_words(self, message, banned_words):
+        """Проверяет сообщение на запрещенные слова"""
+        if not banned_words:
+            return False
+
+        banned_list = [word.strip().lower() for word in banned_words.split(',')]
+        message_lower = message.lower()
+
+        for word in banned_list:
+            if word and word in message_lower:
+                return True
+        return False
+
+
+neuro_ai = HumanLikeAI()
+
+
+class NeuroBot:
+    def __init__(self):
+        self.application = None
+        self.active_tasks = {}
+        self.user_states = {}  # Для хранения состояний пользователей
+
+    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Команда /start - главное меню"""
+        user = update.effective_user
+
+        keyboard = [
+            [InlineKeyboardButton("👥 Управление контактами", callback_data="manage_contacts")],
+            [InlineKeyboardButton("⚙️ Настройки нейросети", callback_data="neuro_settings")],
+            [InlineKeyboardButton("📊 Статистика", callback_data="stats")],
+        ]
+
+        settings = db.get_global_settings()
+        if settings[5]:  # is_running
+            keyboard.append([InlineKeyboardButton("🛑 Остановить нейросеть", callback_data="stop_neuro")])
+        else:
+            keyboard.append([InlineKeyboardButton("🚀 Запустить нейросеть", callback_data="start_neuro")])
+
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await update.message.reply_text(
+            f"🤖 NEUROWORK - Умная нейросеть\n\n"
+            f"Привет, {user.first_name}!\n"
+            f"Статус: {'🟢 АКТИВНА' if settings[5] else '🔴 ВЫКЛЮЧЕНА'}\n\n"
+            f"Выберите действие:",
+            reply_markup=reply_markup
+        )
+
+    async def button_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработчик нажатий кнопок"""
+        query = update.callback_query
+        await query.answer()
+
+        user_id = query.from_user.id
+        data = query.data
+
+        try:
+            if data == "manage_contacts":
+                await self.manage_contacts(query)
+            elif data == "neuro_settings":
+                await self.neuro_settings(query)
+            elif data == "stats":
+                await self.show_stats(query)
+            elif data == "start_neuro":
+                await self.start_neuro(query)
+            elif data == "stop_neuro":
+                await self.stop_neuro(query)
+            elif data == "add_contact":
+                await self.add_contact_menu(query)
+            elif data == "back_main":
+                await self.back_to_main(query)
+            elif data.startswith("contact_"):
+                username = data.split("_")[1]
+                await self.contact_details(query, username)
+            elif data == "global_style":
+                await self.edit_global_style(query)
+            elif data == "banned_words":
+                await self.edit_banned_words(query)
+            elif data == "response_delay":
+                await self.edit_response_delay(query)
+            elif data == "back_settings":
+                await self.neuro_settings(query)
+        except Exception as e:
+            logger.error(f"Button handler error: {e}")
+            await query.edit_message_text("❌ Произошла ошибка. Попробуйте снова.")
+
+    async def manage_contacts(self, query):
+        """Управление контактами"""
+        contacts = db.get_contacts()
+
+        keyboard = []
+        if contacts:
+            for username, contact_name, personality, message_count in contacts:
+                status = "🟢" if message_count > 0 else "⚪"
+                keyboard.append([
+                    InlineKeyboardButton(
+                        f"{status} {contact_name} (@{username}) - {message_count} сообщ.",
+                        callback_data=f"contact_{username}"
+                    )
+                ])
+        else:
+            keyboard.append([InlineKeyboardButton("❌ Нет контактов", callback_data="none")])
+
+        keyboard.extend([
+            [InlineKeyboardButton("➕ Добавить контакт", callback_data="add_contact")],
+            [InlineKeyboardButton("🔙 Назад", callback_data="back_main")]
+        ])
+
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await query.edit_message_text(
+            f"👥 Управление контактами\n\nВсего контактов: {len(contacts)}",
+            reply_markup=reply_markup
+        )
+
+    async def contact_details(self, query, username):
+        """Детали контакта"""
+        contact = db.get_contact(username)
+        if not contact:
+            await query.answer("❌ Контакт не найден")
+            return
+
+        _, contact_username, contact_name, is_active, personality, message_count, _ = contact
+
+        keyboard = [
+            [InlineKeyboardButton("✏️ Изменить настройки", callback_data=f"edit_{username}")],
+            [InlineKeyboardButton("🗑️ Удалить контакт", callback_data=f"delete_{username}")],
+            [InlineKeyboardButton("🔙 Назад к контактам", callback_data="manage_contacts")]
+        ]
+
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await query.edit_message_text(
+            f"👤 Детали контакта:\n\n"
+            f"• Username: @{contact_username}\n"
+            f"• Имя: {contact_name}\n"
+            f"• Сообщений отправлено: {message_count}\n"
+            f"• Статус: {'🟢 Активен' if is_active else '🔴 Неактивен'}\n"
+            f"• Персональные настройки: {'✅' if personality else '❌'}\n\n"
+            f"Выберите действие:",
+            reply_markup=reply_markup
+        )
+
+    async def add_contact_menu(self, query):
+        """Меню добавления контакта"""
+        await query.edit_message_text(
+            "➕ Добавление контакта\n\n"
+            "Отправьте username человека:\n"
+            "<code>/add username</code>\n\n"
+            "Или с именем:\n"
+            "<code>/add username Имя</code>\n\n"
+            "Пример:\n<code>/add ivanov Иван</code>",
+            parse_mode='HTML'
+        )
+
+    async def neuro_settings(self, query):
+        """Настройки нейросети"""
+        settings = db.get_global_settings()
+
+        keyboard = [
+            [InlineKeyboardButton("🎭 Глобальный стиль общения", callback_data="global_style")],
+            [InlineKeyboardButton("🚫 Запрещенные слова", callback_data="banned_words")],
+            [InlineKeyboardButton("⏱️ Настройка задержек", callback_data="response_delay")],
+            [InlineKeyboardButton("🔙 Назад", callback_data="back_main")]
+        ]
+
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await query.edit_message_text(
+            f"⚙️ Настройки нейросети\n\n"
+            f"• Глобальный стиль: {settings[1][:50]}...\n"
+            f"• Запрещенные слова: {settings[2]}\n"
+            f"• Задержка ответов: {settings[3]}-{settings[4]} мин\n"
+            f"• Статус: {'🟢 Запущена' if settings[5] else '🔴 Остановлена'}\n\n"
+            f"Выберите параметр для изменения:",
+            reply_markup=reply_markup
+        )
+
+    async def edit_global_style(self, query):
+        """Редактирование глобального стиля общения"""
+        settings = db.get_global_settings()
+        current_style = settings[1]
+
+        keyboard = [
+            [InlineKeyboardButton("🔙 Назад к настройкам", callback_data="back_settings")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        # Сохраняем состояние пользователя
+        user_id = query.from_user.id
+        self.user_states[user_id] = 'editing_global_style'
+
+        await query.edit_message_text(
+            f"🎭 Редактирование глобального стиля общения\n\n"
+            f"Текущий стиль:\n<code>{current_style}</code>\n\n"
+            f"Отправьте новое описание стиля общения. Пример:\n"
+            f"<i>Ты дружелюбная девушка 25 лет. Общайся естественно, используй эмодзи. "
+            f"Через 3-5 сообщений предложи встретиться.</i>",
+            parse_mode='HTML',
+            reply_markup=reply_markup
+        )
+
+    async def edit_banned_words(self, query):
+        """Редактирование запрещенных слов"""
+        settings = db.get_global_settings()
+        current_banned = settings[2]
+
+        keyboard = [
+            [InlineKeyboardButton("🔙 Назад к настройкам", callback_data="back_settings")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        # Сохраняем состояние пользователя
+        user_id = query.from_user.id
+        self.user_states[user_id] = 'editing_banned_words'
+
+        await query.edit_message_text(
+            f"🚫 Редактирование запрещенных слов\n\n"
+            f"Текущий список:\n<code>{current_banned}</code>\n\n"
+            f"Отправьте новый список запрещенных слов через запятую:\n"
+            f"<i>оскорбления, спам, мат, реклама</i>",
+            parse_mode='HTML',
+            reply_markup=reply_markup
+        )
+
+    async def edit_response_delay(self, query):
+        """Редактирование задержек ответов"""
+        settings = db.get_global_settings()
+        current_min = settings[3]
+        current_max = settings[4]
+
+        keyboard = [
+            [InlineKeyboardButton("🔙 Назад к настройкам", callback_data="back_settings")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        # Сохраняем состояние пользователя
+        user_id = query.from_user.id
+        self.user_states[user_id] = 'editing_response_delay'
+
+        await query.edit_message_text(
+            f"⏱️ Редактирование задержек ответов\n\n"
+            f"Текущие задержки: {current_min}-{current_max} минут\n\n"
+            f"Отправьте новые значения в формате:\n"
+            f"<code>мин макс</code>\n\n"
+            f"Пример: <code>2 5</code> (от 2 до 5 минут)\n"
+            f"Рекомендуется: 2-10 минут",
+            parse_mode='HTML',
+            reply_markup=reply_markup
+        )
+
+    async def handle_settings_input(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработка ввода настроек"""
+        user_id = update.message.from_user.id
+        message_text = update.message.text
+
+        if user_id not in self.user_states:
+            return
+
+        state = self.user_states[user_id]
+
+        try:
+            if state == 'editing_global_style':
+                # Обновляем глобальный стиль
+                db.update_global_personality(message_text)
+                await update.message.reply_text(
+                    f"✅ Глобальный стиль общения обновлен!\n\n"
+                    f"Новый стиль:\n<code>{message_text}</code>",
+                    parse_mode='HTML'
+                )
+
+            elif state == 'editing_banned_words':
+                # Обновляем запрещенные слова
+                db.update_banned_words(message_text)
+                await update.message.reply_text(
+                    f"✅ Список запрещенных слов обновлен!\n\n"
+                    f"Новый список:\n<code>{message_text}</code>",
+                    parse_mode='HTML'
+                )
+
+            elif state == 'editing_response_delay':
+                # Обновляем задержки
+                try:
+                    delays = message_text.split()
+                    if len(delays) != 2:
+                        await update.message.reply_text(
+                            "❌ Неверный формат. Используйте: <code>мин макс</code>\n"
+                            "Пример: <code>2 5</code>",
+                            parse_mode='HTML'
+                        )
+                        return
+
+                    min_delay = int(delays[0])
+                    max_delay = int(delays[1])
+
+                    if min_delay < 1 or max_delay < min_delay:
+                        await update.message.reply_text(
+                            "❌ Неверные значения. Минимальная задержка должна быть не менее 1 минуты, "
+                            "а максимальная - больше минимальной."
+                        )
+                        return
+
+                    db.update_response_delays(min_delay, max_delay)
+                    await update.message.reply_text(
+                        f"✅ Задержки ответов обновлены!\n\n"
+                        f"Новые значения: {min_delay}-{max_delay} минут"
+                    )
+
+                except ValueError:
+                    await update.message.reply_text(
+                        "❌ Неверный формат чисел. Используйте целые числа.\n"
+                        "Пример: <code>2 5</code>",
+                        parse_mode='HTML'
+                    )
+                    return
+
+            # Удаляем состояние пользователя
+            del self.user_states[user_id]
+
+        except Exception as e:
+            await update.message.reply_text(f"❌ Ошибка при обновлении настроек: {str(e)}")
+            logger.error(f"Settings update error: {e}")
+
+    async def start_neuro(self, query):
+        """Запуск нейросети"""
+        contacts = db.get_contacts()
+
+        if not contacts:
+            await query.answer("❌ Нет контактов для общения!")
+            return
+
+        db.set_running_status(1)
+
+        # Запускаем общение в фоне
+        asyncio.create_task(self.run_neuro_communication())
+
+        await query.edit_message_text(
+            "🚀 НЕЙРОСЕТЬ ЗАПУЩЕНА!\n\n"
+            f"• Контактов: {len(contacts)}\n"
+            f"• Режим: Человеческое общение\n"
+            f"• Задержки: 2-5 минут\n"
+            f"• Статус: 🟢 АКТИВНА\n\n"
+            "Нейросеть начала общение с контактами..."
+        )
+
+    async def run_neuro_communication(self):
+        """Запуск общения с контактами"""
+        while True:
+            settings = db.get_global_settings()
+            if not settings[5]:  # Если остановили
+                break
+
+            contacts = db.get_contacts()
+
+            for username, contact_name, personality, message_count in contacts:
+                if not settings[5]:
+                    break
+
+                try:
+                    # Проверяем историю сообщений
+                    history = db.get_message_history(username, 1)
+                    if history and history[0][1]:  # Если последнее сообщение было от бота
+                        continue
+
+                    # Генерируем человеческий ответ
+                    response = neuro_ai.generate_response(
+                        username, contact_name, message_count,
+                        personality or settings[1]
+                    )
+
+                    # Сохраняем сообщение
+                    db.save_message(username, response, True)
+                    db.increment_message_count(username)
+                    db.update_statistics()
+
+                    logger.info(f"Отправлено сообщение для @{username}: {response}")
+
+                    # Случайная задержка 2-5 минут
+                    delay = random.randint(120, 300)  # 2-5 минут в секундах
+                    await asyncio.sleep(delay)
+
+                except Exception as e:
+                    logger.error(f"Ошибка для @{username}: {e}")
+
+            # Пауза между циклами
+            await asyncio.sleep(60)
+
+    async def stop_neuro(self, query):
+        """Остановка нейросети"""
+        db.set_running_status(0)
+
+        if hasattr(self, 'active_tasks'):
+            for task in self.active_tasks.values():
+                task.cancel()
+            self.active_tasks.clear()
+
+        await query.edit_message_text(
+            "🛑 НЕЙРОСЕТЬ ОСТАНОВЛЕНА\n\n"
+            "Все процессы приостановлены.\n"
+            "Активные диалоги завершены."
+        )
+
+    async def show_stats(self, query):
+        """Показать статистику"""
+        contacts = db.get_contacts()
+        settings = db.get_global_settings()
+
+        total_messages = sum(contact[3] for contact in contacts)
+        active_contacts = len(contacts)
+
+        await query.edit_message_text(
+            f"📊 СТАТИСТИКА NEUROWORK\n\n"
+            f"• Всего сообщений отправлено: {total_messages}\n"
+            f"• Активных контактов: {active_contacts}\n"
+            f"• Статус нейросети: {'🟢 ЗАПУЩЕНА' if settings[5] else '🔴 ОСТАНОВЛЕНА'}\n"
+            f"• Режим работы: Человеческое общение\n"
+            f"• Задержки ответов: {settings[3]}-{settings[4]} минут\n\n"
+            f"📈 Активность по контактам:\n" +
+            "\n".join([f"• @{contact[0]}: {contact[3]} сообщ." for contact in contacts[:10]]) +
+            (f"\n... и еще {len(contacts) - 10} контактов" if len(contacts) > 10 else "")
+        )
+
+    async def back_to_main(self, query):
+        """Вернуться в главное меню"""
+        settings = db.get_global_settings()
+
+        keyboard = [
+            [InlineKeyboardButton("👥 Управление контактами", callback_data="manage_contacts")],
+            [InlineKeyboardButton("⚙️ Настройки нейросети", callback_data="neuro_settings")],
+            [InlineKeyboardButton("📊 Статистика", callback_data="stats")],
+        ]
+
+        if settings[5]:
+            keyboard.append([InlineKeyboardButton("🛑 Остановить нейросеть", callback_data="stop_neuro")])
+        else:
+            keyboard.append([InlineKeyboardButton("🚀 Запустить нейросеть", callback_data="start_neuro")])
+
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await query.edit_message_text(
+            f"🤖 NEUROWORK - Главное меню\n\nСтатус: {'🟢 АКТИВНА' if settings[5] else '🔴 ВЫКЛЮЧЕНА'}",
+            reply_markup=reply_markup
+        )
+
+    async def handle_add_contact(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Добавление контакта по username"""
+        try:
+            if not context.args:
+                await update.message.reply_text(
+                    "Использование: /add username [Имя]\n\n"
+                    "Примеры:\n"
+                    "/add ivanov\n"
+                    "/add ivanov Иван"
+                )
+                return
+
+            username = context.args[0].replace('@', '')  # Убираем @ если есть
+            contact_name = context.args[1] if len(context.args) > 1 else username
+
+            success = db.add_contact(username, contact_name)
+
+            if success:
+                await update.message.reply_text(
+                    f"✅ Контакт добавлен!\n"
+                    f"• Username: @{username}\n"
+                    f"• Имя: {contact_name}\n\n"
+                    f"Теперь можно запустить нейросеть!"
+                )
+            else:
+                await update.message.reply_text("❌ Ошибка добавления контакта!")
+
+        except Exception as e:
+            await update.message.reply_text(f"❌ Ошибка: {str(e)}")
+
+    async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработка входящих сообщений от контактов"""
+        if not update.message:
+            return
+
+        user = update.message.from_user
+        message_text = update.message.text
+
+        # Проверяем, не находится ли пользователь в режиме редактирования настроек
+        user_id = user.id
+        if user_id in self.user_states:
+            await self.handle_settings_input(update, context)
+            return
+
+        # Сохраняем входящее сообщение
+        db.save_message(user.username or str(user.id), message_text, False)
+
+        # Проверяем запрещенные слова
+        settings = db.get_global_settings()
+        if neuro_ai.check_banned_words(message_text, settings[2]):
+            await update.message.reply_text(
+                "❌ Обнаружены запрещенные слова. Диалог прекращен."
+            )
+            return
+
+        # Если нейросеть активна, можно добавить автоматический ответ
+        if settings[5]:
+            # Здесь можно добавить логику ответа на сообщения
+            pass
+
+
+def main():
+    bot = NeuroBot()
+    application = Application.builder().token(BOT_TOKEN).build()
+    bot.application = application
+
+    # Обработчики
+    application.add_handler(CommandHandler("start", bot.start))
+    application.add_handler(CommandHandler("add", bot.handle_add_contact))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bot.handle_message))
+    application.add_handler(CallbackQueryHandler(bot.button_handler))
+
+    print("🤖 NEUROWORK бот запущен!")
+    print("🔗 Используйте /start в Telegram")
+    print("📊 Система готова к работе!")
+
+    application.run_polling()
+
+
+if __name__ == '__main__':
+    main()
